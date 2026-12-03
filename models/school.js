@@ -64,7 +64,7 @@ const School = schoolSequelize.define(
       allowNull: true,
     },
     status: {
-      type: DataTypes.ENUM("active", "inactive"),
+      type: DataTypes.ENUM("active", "inactive","transport_only"),
       defaultValue: "active",
     },
     upi_id: {

@@ -49,7 +49,7 @@ module.exports = {
         allowNull: true,
       },
       status: {
-        type: Sequelize.ENUM("active", "inactive"),
+        type: Sequelize.ENUM("active", "inactive","transport_only"),
         defaultValue: "active",
       },
       trash: {
