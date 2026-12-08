@@ -47,6 +47,7 @@ const Event = require("./event");
 const ParentNote = require("./parent_note");
 const ParentNoteStudent = require("./parent_note_student");
 const StudentsStopStatus = require("./tracker/students_stop_status");
+const TransportLeave = require("./tracker/transport_leave");
 const TransportInvoice = require("./transport_invoice");
 const Competency = require("./assesment/competency");
 const CompetencyIndicator = require("./assesment/competency_indicator");
@@ -324,6 +325,32 @@ StudentsStopStatus.belongsTo(Student, {
 Student.hasMany(StudentsStopStatus, {
   foreignKey: "student_id",
 })
+
+// Transport Leave associations
+TransportLeave.belongsTo(School, {
+  foreignKey: "school_id",
+  as: "school",
+});
+School.hasMany(TransportLeave, {
+  foreignKey: "school_id",
+  as: "transportLeaves",
+});
+TransportLeave.belongsTo(Student, {
+  foreignKey: "student_id",
+  as: "student",
+});
+Student.hasMany(TransportLeave, {
+  foreignKey: "student_id",
+  as: "transportLeaves",
+});
+TransportLeave.belongsTo(User, {
+  foreignKey: "created_by",
+  as: "creator",
+});
+TransportLeave.belongsTo(User, {
+  foreignKey: "reviewed_by",
+  as: "reviewer",
+});
   
 StudentTransfer.belongsTo(Student, { foreignKey: "student_id" });
 StudentTransfer.belongsTo(School, {
@@ -454,6 +481,7 @@ module.exports = {
   Vehicle,
   Stop,
   Routes,
+  TransportLeave,
   Session,
   StudentTransfer,
   ExamTimetable,

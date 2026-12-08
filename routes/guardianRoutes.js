@@ -8,7 +8,7 @@ const selectionListController = require("../controllers/selectionListController"
 const messageController = require("../controllers/messageController");
 const reportController =require("../controllers/reportController");
 const { upload, uploadWithErrorHandler } = require("../middlewares/upload");
-const { body, param } = require("express-validator");
+const { body, param, query } = require("express-validator");
 const { validate } = require("../middlewares/validateMiddleware");
 const { storageUploadMiddleware } = require("../middlewares/storageUploads");
 
@@ -312,5 +312,47 @@ router.get("/getMessageTypes", selectionListController.getMessageTypes);
 router.post("/createMessage",messageController.createMessage);
 router.get("/getMyChats", messageController.getMyChats);
 router.get("/getMessagesByChatId/:chat_id", messageController.getMessagesByChatId);
+
+// Transport Leave Management
+router.post(
+  "/transportLeaves",
+  [
+    body("student_id").notEmpty().isInt({ min: 1 }).toInt(),
+    body("leave_date").notEmpty().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    body("trip_type").optional().isString().trim().isIn(["pickup", "dropoff", "both"]),
+    body("reason").optional({ values: "null" }).isString().trim().isLength({ max: 255 }),
+  ],
+  validate,
+  trackerController.createTransportLeave
+);
+router.get(
+  "/transportLeaves",
+  [
+    query("student_id").optional().isInt({ min: 1 }).toInt(),
+    query("from_date").optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    query("to_date").optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    query("status").optional().isString().trim().isIn(["pending", "accepted", "rejected"]),
+    query("page").optional().isInt({ min: 1 }).toInt(),
+    query("limit").optional().isInt({ min: 1, max: 100 }).toInt(),
+  ],
+  trackerController.getParentTransportLeaves
+);
+router.put(
+  "/transportLeaves/:id",
+  [
+    param("id").notEmpty().isInt({ min: 1 }).toInt(),
+    body("leave_date").optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    body("trip_type").optional().isString().trim().isIn(["pickup", "dropoff", "both"]),
+    body("reason").optional({ values: "null" }).isString().trim().isLength({ max: 255 }),
+  ],
+  validate,
+  trackerController.updateParentTransportLeave
+);
+router.delete(
+  "/transportLeaves/:id",
+  [param("id").notEmpty().isInt({ min: 1 }).toInt()],
+  validate,
+  trackerController.deleteParentTransportLeave
+);
 
 module.exports = router;

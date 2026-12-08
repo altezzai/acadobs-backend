@@ -10,6 +10,8 @@ const selectionListController = require("../controllers/selectionListController"
 
 const { upload, uploadWithErrorHandler } = require("../middlewares/upload");
 const { storageUploadMiddleware } = require("../middlewares/storageUploads");
+const { body, param, query } = require("express-validator");
+const { validate } = require("../middlewares/validateMiddleware");
 const schoolUploads = [
   { name: "image", maxCount: 1 },
   { name: "logo", maxCount: 1 },
@@ -804,5 +806,58 @@ router.get("/getTermTypeForTransportationInvoice",selectionListController.getTer
 router.get("/getClassRangeForSubject",selectionListController.getClassRangeForSubject);
 router.get("/getPaymentCategories",selectionListController.getPaymentCategories);
 router.get("/getGuardianRelations",selectionListController.getGuardianRelations);
+
+// Transport Leave Management
+router.get(
+  "/transport-leaves",
+  [
+    query("student_id").optional().isInt({ min: 1 }).toInt(),
+    query("route_id").optional().isInt({ min: 1 }).toInt(),
+    query("from_date").optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    query("to_date").optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    query("status").optional().isString().trim().isIn(["pending", "accepted", "rejected"]),
+    query("trip_type").optional().isString().trim().isIn(["pickup", "dropoff", "both"]),
+    query("page").optional().isInt({ min: 1 }).toInt(),
+    query("limit").optional().isInt({ min: 1, max: 100 }).toInt(),
+  ],
+  validate,
+  trackerController.getAdminTransportLeaves
+);
+router.get(
+  "/transport-leaves/:id",
+  [param("id").notEmpty().isInt({ min: 1 }).toInt()],
+  validate,
+  trackerController.getAdminTransportLeaveById
+);
+router.put(
+  "/transport-leaves/:id",
+  [
+    param("id").notEmpty().isInt({ min: 1 }).toInt(),
+    body("student_id").optional().isInt({ min: 1 }).toInt(),
+    body("leave_date").optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    body("trip_type").optional().isString().trim().isIn(["pickup", "dropoff", "both"]),
+    body("reason").optional({ values: "null" }).isString().trim().isLength({ max: 255 }),
+    body("status").optional().isString().trim().isIn(["pending", "accepted", "rejected"]),
+    body("staff_remarks").optional({ values: "null" }).isString().trim().isLength({ max: 1000 }),
+  ],
+  validate,
+  trackerController.updateAdminTransportLeave
+);
+router.delete(
+  "/transport-leaves/:id",
+  [param("id").notEmpty().isInt({ min: 1 }).toInt()],
+  validate,
+  trackerController.deleteAdminTransportLeave
+);
+router.patch(
+  "/transport-leaves/:id/status",
+  [
+    param("id").notEmpty().isInt({ min: 1 }).toInt(),
+    body("status").notEmpty().isString().trim().isIn(["pending", "accepted", "rejected"]),
+    body("staff_remarks").optional({ values: "null" }).isString().trim().isLength({ max: 1000 }),
+  ],
+  validate,
+  trackerController.changeAdminTransportLeaveStatus
+);
 
 module.exports = router;

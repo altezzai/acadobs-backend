@@ -4,6 +4,8 @@ const trackerController = require("../controllers/trackerController");
 const commonController = require("../controllers/commonController");
 const { upload, uploadWithErrorHandler } = require("../middlewares/upload");
 const { storageUploadMiddleware } = require("../middlewares/storageUploads");
+const { body, param, query } = require("express-validator");
+const { validate } = require("../middlewares/validateMiddleware");
 const { route } = require("./schoolAdminRoutes");
 
 router.get("/getDriverAssignedRoutes", trackerController.DriverAssignedRoutes);
@@ -39,5 +41,57 @@ router.get("/getMyProfileAndSchoolDetails",commonController.getMyProfileAndSchoo
 router.get("/getTransportInvoiceByStudentId/:id",commonController.getTransportInvoiceByStudentId);
 router.get("/getStudentDetailsById/:id", commonController.getStudentDetailsById);
 
+// Transport Leave Management
+router.get(
+  "/transportLeaves/daily-summary",
+  [
+    query("date").notEmpty().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    query("route_id").notEmpty().isInt({ min: 1 }).toInt(),
+  ],
+  // validate,
+  trackerController.getDailyRouteTransportLeaveSummary
+);
+router.get(
+  "/transportLeaves",
+  [
+    query("route_id").isInt({ min: 1 }).toInt(),
+    query("date").optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    query("student_id").optional().isInt({ min: 1 }).toInt(),
+    query("trip_type").optional().isString().trim().isIn(["pickup", "dropoff", "both"]),
+    query("status").optional().isString().trim().isIn(["pending", "accepted", "rejected"]),
+    query("page").optional().isInt({ min: 1 }).toInt(),
+    query("limit").optional().isInt({ min: 1, max: 100 }).toInt(),
+  ],
+  // validate,
+  trackerController.getDriverTransportLeaves
+);
+router.patch(
+  "/transportLeaves/:id/accept",
+  [
+    param("id").notEmpty().isInt({ min: 1 }).toInt(),
+    body("staff_remarks").optional({ values: "null" }).isString().trim().isLength({ max: 1000 }),
+  ],
+  // validate,
+  trackerController.acceptTransportLeave
+);
+router.patch(
+  "/transportLeaves/:id/reject",
+  [
+    param("id").notEmpty().isInt({ min: 1 }).toInt(),
+    body("staff_remarks").optional({ values: "null" }).isString().trim().isLength({ max: 1000 }),
+  ],
+  validate,
+  trackerController.rejectTransportLeave
+);
+router.get(
+  "/students/:studentId/transport-leave",
+  [
+    param("studentId").notEmpty().isInt({ min: 1 }).toInt(),
+    query("date").notEmpty().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),
+    query("trip_type").optional().isString().trim().isIn(["pickup", "dropoff", "both"]),
+  ],
+  // validate,
+  trackerController.checkStudentTransportLeave
+);
 
 module.exports = router;

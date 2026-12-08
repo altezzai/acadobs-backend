@@ -1,10 +1,13 @@
 const { where } = require("sequelize");
 const moment = require("moment");
+const momentTz = require("moment-timezone");
 const Driver = require("../models/tracker/driver");
 const Routes  = require("../models/tracker/routes");
 const Stop = require("../models/tracker/stop");
 const StopRoute = require("../models/tracker/stop_route");
 const Student  = require("../models/student");
+const Guardian = require("../models/guardian");
+const TransportLeave = require("../models/tracker/transport_leave");
 const LiveLocation = require("../models/tracker/livelocation");
 const User = require("../models/user");
 const StudentsStopStatus = require("../models/tracker/students_stop_status");
@@ -14,6 +17,7 @@ const { Sequelize } = require("sequelize");
 const { Op } = require("sequelize");
 const cron = require("node-cron");
 const { deleteFile } = require("../middlewares/storageUploads");
+const { sendPushNotification } = require("../utils/notifcationHandler");
 const logger = require("../utils/logger");
 const { schoolSequelize } = require("../config/connection");
 
@@ -2851,6 +2855,1445 @@ cron.schedule(
 
 
 
+// =============================================================================
+// TRANSPORT LEAVE MANAGEMENT
+// =============================================================================
+
+const ACTIVE_TRANSPORT_LEAVE_WHERE = {
+  trash: false,
+  deletedAt: null,
+};
+
+const TRANSPORT_LEAVE_TZ = process.env.APP_TIMEZONE || "Asia/Kolkata";
+
+const toIntOrUndefined = (val) => {
+  if (val === undefined || val === null || val === "") return undefined;
+  const n = Number(val);
+  return Number.isInteger(n) ? n : undefined;
+};
+
+const isValidDateStr = (dateStr) =>
+  typeof dateStr === "string" && moment(dateStr, "YYYY-MM-DD", true).isValid();
+
+const getTodayDateStr = () =>
+  momentTz().tz(TRANSPORT_LEAVE_TZ).format("YYYY-MM-DD");
+
+const tripCoversRequested = (leaveTripType, requestedTripType) => {
+  if (!requestedTripType || requestedTripType === "both") return true;
+  return leaveTripType === "both" || leaveTripType === requestedTripType;
+};
+
+const safeSendTransportLeaveNotification = async (tokens, title, body, data) => {
+  try {
+    const validTokens = (tokens || []).filter(Boolean);
+    if (validTokens.length === 0) return;
+    await sendPushNotification(validTokens, title, body, data);
+  } catch (err) {
+    logger.error("Transport leave notification error:", err);
+  }
+};
+
+const resolveStudentRouteForLeave = async (student, tripType, schoolId) => {
+  let routeId = null;
+  if (tripType === "pickup") {
+    routeId = student.route_id || null;
+  } else if (tripType === "dropoff") {
+    routeId = student.drop_route_id || student.route_id || null;
+  } else {
+    routeId = student.route_id || student.drop_route_id || null;
+  }
+
+  if (!routeId) {
+    return {
+      error: "Student is not assigned to an active transport route for the selected trip type.",
+      statusCode: 400,
+    };
+  }
+
+  const route = await Routes.findOne({
+    where: { id: routeId, school_id: schoolId, trash: false },
+    attributes: ["id", "route_name", "driver_id", "type", "pickId"],
+  });
+
+  if (!route) {
+    return {
+      error: "Student's assigned transport route was not found or is inactive.",
+      statusCode: 400,
+    };
+  }
+
+  return { route };
+};
+
+const notifyDriversOnTransportLeaveCreate = async (leave, student, primaryRoute, schoolId) => {
+  const driverUserIds = new Set();
+  if (primaryRoute.driver_id) {
+    driverUserIds.add(primaryRoute.driver_id);
+  }
+  if (
+    (leave.trip_type === "both" || leave.trip_type === "dropoff") &&
+    student.drop_route_id &&
+    student.drop_route_id !== primaryRoute.id
+  ) {
+    const dropRoute = await Routes.findOne({
+      where: { id: student.drop_route_id, school_id: schoolId, trash: false },
+      attributes: ["id", "driver_id"],
+    });
+    if (dropRoute && dropRoute.driver_id) {
+      driverUserIds.add(dropRoute.driver_id);
+    }
+  }
+  if (driverUserIds.size === 0) return;
+
+  const drivers = await User.findAll({
+    where: { id: { [Op.in]: Array.from(driverUserIds) }, trash: false },
+    attributes: ["id", "fcm_token"],
+  });
+  const tokens = drivers.map((d) => d.fcm_token).filter(Boolean);
+  await safeSendTransportLeaveNotification(
+    tokens,
+    "New Transport Leave Request",
+    `${student.full_name} has a transport leave request (${leave.trip_type}) for ${leave.leave_date}.`,
+    {
+      type: "transport_leave_created",
+      leave_id: String(leave.id),
+      student_id: String(student.id),
+      route_id: String(primaryRoute.id),
+      leave_date: String(leave.leave_date),
+      trip_type: String(leave.trip_type),
+      status: String(leave.status),
+    }
+  );
+};
+
+const notifyParentOnTransportLeaveStatus = async (leave, student, newStatus) => {
+  if (!student || !student.guardian_id) return;
+  const parentUser = await User.findOne({
+    where: { id: student.guardian_id, trash: false },
+    attributes: ["id", "fcm_token"],
+  });
+  if (!parentUser || !parentUser.fcm_token) return;
+
+  const label =
+    newStatus === "accepted"
+      ? "Accepted"
+      : newStatus === "rejected"
+        ? "Rejected"
+        : "Updated";
+
+  await safeSendTransportLeaveNotification(
+    [parentUser.fcm_token],
+    `Transport Leave ${label}`,
+    `Transport leave for ${student.full_name} on ${leave.leave_date} (${leave.trip_type}) has been ${newStatus}.${
+      leave.staff_remarks ? ` Remarks: ${leave.staff_remarks}` : ""
+    }`,
+    {
+      type: `transport_leave_${newStatus}`,
+      leave_id: String(leave.id),
+      student_id: String(student.id),
+      leave_date: String(leave.leave_date),
+      trip_type: String(leave.trip_type),
+      status: String(newStatus),
+    }
+  );
+};
+
+const getStudentRouteForTrip = (student, tripType) => {
+  if (!student) return null;
+  if (tripType === "dropoff") {
+    return student.dropRoute || student.routes || null;
+  }
+  return student.routes || student.dropRoute || null;
+};
+
+const isDriverAuthorizedForTransportLeave = (assignedRouteIds, leave, student) => {
+  if (!student) return false;
+  if (
+    (leave.trip_type === "dropoff" || leave.trip_type === "both") &&
+    student.drop_route_id &&
+    assignedRouteIds.includes(student.drop_route_id)
+  ) {
+    return true;
+  }
+  if (
+    (leave.trip_type === "pickup" || leave.trip_type === "both") &&
+    student.route_id &&
+    assignedRouteIds.includes(student.route_id)
+  ) {
+    return true;
+  }
+  // Fallback if student has only pickup route_id used for both trips
+  if (
+    leave.trip_type === "dropoff" &&
+    !student.drop_route_id &&
+    student.route_id &&
+    assignedRouteIds.includes(student.route_id)
+  ) {
+    return true;
+  }
+  return false;
+};
+
+// -------------------- Parent Transport Leave Handlers --------------------
+
+const createTransportLeave = async (req, res) => {
+  try {
+    const userId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const student_id = toIntOrUndefined(req.body.student_id);
+    const { leave_date, reason = null } = req.body;
+    const trip_type = req.body.trip_type || "both";
+
+    if (!isValidDateStr(leave_date)) {
+      return res.status(400).json({
+        success: false,
+        message: "Invalid leave_date. Expected a valid YYYY-MM-DD date.",
+      });
+    }
+    if (leave_date < getTodayDateStr()) {
+      return res.status(400).json({
+        success: false,
+        message: "Leave date cannot be in the past.",
+      });
+    }
+
+    const student = await Student.findOne({
+      where: { id: student_id, school_id: schoolId, trash: false },
+      attributes: ["id", "full_name", "guardian_id", "route_id", "drop_route_id", "one_way"],
+    });
+
+    if (!student) {
+      return res.status(404).json({ success: false, message: "Student not found." });
+    }
+    if (student.guardian_id !== userId) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: You can only mark transport leave for your own children.",
+      });
+    }
+
+    const resolved = await resolveStudentRouteForLeave(student, trip_type, schoolId);
+    if (resolved.error) {
+      return res.status(resolved.statusCode).json({ success: false, message: resolved.error });
+    }
+    const route = resolved.route;
+
+    const existing = await TransportLeave.findOne({
+      where: {
+        student_id: student.id,
+        leave_date,
+        ...ACTIVE_TRANSPORT_LEAVE_WHERE,
+      },
+    });
+    if (existing) {
+      return res.status(409).json({
+        success: false,
+        message:
+          "An active transport leave request already exists for this student on the selected date.",
+      });
+    }
+
+    let created;
+    try {
+      created = await TransportLeave.create({
+        school_id: schoolId,
+        student_id: student.id,
+        leave_date,
+        trip_type,
+        reason: reason || null,
+        status: "pending",
+        created_by: userId,
+        trash: false,
+        deletedAt: null,
+      });
+    } catch (err) {
+      if (err.name === "SequelizeUniqueConstraintError") {
+        return res.status(409).json({
+          success: false,
+          message:
+            "An active transport leave request already exists for this student on the selected date.",
+        });
+      }
+      throw err;
+    }
+
+    await notifyDriversOnTransportLeaveCreate(created, student, route, schoolId);
+
+    return res.status(201).json({
+      success: true,
+      message: "Transport leave request created successfully.",
+      data: {
+        id: created.id,
+        student_id: created.student_id,
+        student_name: student.full_name,
+        route_name: route.route_name,
+        leave_date: created.leave_date,
+        trip_type: created.trip_type,
+        reason: created.reason,
+        status: created.status,
+        staff_remarks: created.staff_remarks,
+        created_by: created.created_by,
+        created_at: created.createdAt,
+        reviewed_at: created.reviewedAt,
+      },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error creating transport leave:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const getParentTransportLeaves = async (req, res) => {
+  try {
+    const userId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const page = toIntOrUndefined(req.query.page) || 1;
+    const limit = toIntOrUndefined(req.query.limit) || 10;
+    const offset = (page - 1) * limit;
+    const filterStudentId = toIntOrUndefined(req.query.student_id);
+    const { from_date, to_date, status } = req.query;
+    if(!filterStudentId){
+      return res.status(400).json({ success: false, message: "student_id is required." });     
+    }
+    if (from_date && !isValidDateStr(from_date)) {
+      return res.status(400).json({ success: false, message: "Invalid from_date." });
+    }
+    if (to_date && !isValidDateStr(to_date)) {
+      return res.status(400).json({ success: false, message: "Invalid to_date." });
+    }
+
+    const children = await Student.findAll({
+      where: { guardian_id: userId, school_id: schoolId, trash: false },
+      attributes: ["id"],
+    });
+    const childIds = children.map((c) => c.id);
+
+    if (filterStudentId && !childIds.includes(filterStudentId)) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: You can only view transport leaves for your own children.",
+      });
+    }
+
+    if (childIds.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "Transport leave history fetched successfully.",
+        totalcontent: 0,
+        totalPages:0,
+        currentPage: page,     
+        data: [],
+      });
+    }
+
+    const where = {
+      school_id: schoolId,
+      student_id: filterStudentId ? filterStudentId : { [Op.in]: childIds },
+      ...ACTIVE_TRANSPORT_LEAVE_WHERE,
+    };
+    if (status) where.status = status;
+    if (from_date && to_date) {
+      where.leave_date = { [Op.between]: [from_date, to_date] };
+    } else if (from_date) {
+      where.leave_date = { [Op.gte]: from_date };
+    } else if (to_date) {
+      where.leave_date = { [Op.lte]: to_date };
+    }
+
+    const { count, rows } = await TransportLeave.findAndCountAll({
+      where,
+      include: [
+        {
+          model: Student,
+          as: "student",
+          attributes: ["id", "full_name", "reg_no", "route_id", "drop_route_id"],
+          include: [
+            { model: Routes, as: "routes", attributes: ["id", "route_name", "type"], required: false },
+            { model: Routes, as: "dropRoute", attributes: ["id", "route_name", "type"], required: false },
+          ],
+        },
+      ],
+      order: [
+        ["leave_date", "DESC"],
+        ["createdAt", "DESC"],
+      ],
+      limit,
+      offset,
+      distinct: true,
+    });
+
+    const data = rows.map((row) => {
+      const route = getStudentRouteForTrip(row.student, row.trip_type);
+      return {
+        id: row.id,
+        student_id: row.student_id,
+        student_name: row.student ? row.student.full_name : null,
+        leave_date: row.leave_date,
+        route_name: route ? route.route_name : null,
+        trip_type: row.trip_type,
+        reason: row.reason,
+        status: row.status,
+        staff_remarks: row.staff_remarks,
+        created_at: row.createdAt,
+        reviewed_at: row.reviewedAt,
+      };
+    });
+
+  const totalPages = Math.ceil(count / limit);
+    return res.status(200).json({
+      success: true,
+      totalcontent: count,
+      totalPages,
+      currentPage: page,
+      data,
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error listing parent transport leaves:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const updateParentTransportLeave = async (req, res) => {
+  try {
+    const userId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const leaveId = toIntOrUndefined(req.params.id);
+
+    const leave = await TransportLeave.findOne({
+      where: { id: leaveId, school_id: schoolId, ...ACTIVE_TRANSPORT_LEAVE_WHERE },
+      include: [
+        {
+          model: Student,
+          as: "student",
+          attributes: ["id", "full_name", "guardian_id", "route_id", "drop_route_id"],
+          include: [
+            { model: Routes, as: "routes", attributes: ["id", "route_name"], required: false },
+            { model: Routes, as: "dropRoute", attributes: ["id", "route_name"], required: false },
+          ],
+        },
+      ],
+    });
+
+    if (!leave) {
+      return res.status(404).json({ success: false, message: "Transport leave request not found." });
+    }
+    if (!leave.student || leave.student.guardian_id !== userId) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: You can only edit transport leave requests for your own children.",
+      });
+    }
+    if (leave.status === "accepted") {
+      return res.status(400).json({
+        success: false,
+        message: "Transport leave has already been accepted. You cannot edit this request.",
+      });
+    }
+
+    const nextDate = req.body.leave_date !== undefined ? req.body.leave_date : leave.leave_date;
+    const nextTripType = req.body.trip_type !== undefined ? req.body.trip_type : leave.trip_type;
+    const nextReason = req.body.reason !== undefined ? req.body.reason : leave.reason;
+
+    if (req.body.leave_date !== undefined) {
+      if (!isValidDateStr(nextDate)) {
+        return res.status(400).json({ success: false, message: "Invalid leave_date." });
+      }
+      if (nextDate < getTodayDateStr()) {
+        return res.status(400).json({ success: false, message: "Leave date cannot be in the past." });
+      }
+    }
+
+    if (nextDate !== leave.leave_date) {
+      const duplicate = await TransportLeave.findOne({
+        where: {
+          student_id: leave.student_id,
+          leave_date: nextDate,
+          id: { [Op.ne]: leave.id },
+          ...ACTIVE_TRANSPORT_LEAVE_WHERE,
+        },
+      });
+      if (duplicate) {
+        return res.status(409).json({
+          success: false,
+          message:
+            "An active transport leave request already exists for this student on the selected date.",
+        });
+      }
+    }
+
+    let resolvedRoute = getStudentRouteForTrip(leave.student, nextTripType);
+    if (req.body.trip_type !== undefined && nextTripType !== leave.trip_type) {
+      const resolved = await resolveStudentRouteForLeave(leave.student, nextTripType, schoolId);
+      if (resolved.error) {
+        return res.status(resolved.statusCode).json({ success: false, message: resolved.error });
+      }
+      resolvedRoute = resolved.route;
+    }
+
+    const updateFields = {
+      leave_date: nextDate,
+      trip_type: nextTripType,
+      reason: nextReason,
+      updatedAt: new Date(),
+    };
+    if (leave.status === "rejected") {
+      updateFields.status = "pending";
+      updateFields.reviewed_by = null;
+      updateFields.reviewedAt = null;
+    }
+
+    try {
+      await leave.update(updateFields);
+    } catch (err) {
+      if (err.name === "SequelizeUniqueConstraintError") {
+        return res.status(409).json({
+          success: false,
+          message:
+            "An active transport leave request already exists for this student on the selected date.",
+        });
+      }
+      throw err;
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Transport leave request updated successfully.",
+      data: {
+        id: leave.id,
+        student_id: leave.student_id,
+        student_name: leave.student.full_name,
+        route_name: resolvedRoute ? resolvedRoute.route_name : null,
+        leave_date: leave.leave_date,
+        trip_type: leave.trip_type,
+        reason: leave.reason,
+        status: leave.status,
+        staff_remarks: leave.staff_remarks,
+        created_at: leave.createdAt,
+        updated_at: leave.updatedAt,
+        reviewed_at: leave.reviewedAt,
+      },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error updating parent transport leave:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const deleteParentTransportLeave = async (req, res) => {
+  try {
+    const userId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const leaveId = toIntOrUndefined(req.params.id);
+
+    const leave = await TransportLeave.findOne({
+      where: { id: leaveId, school_id: schoolId, ...ACTIVE_TRANSPORT_LEAVE_WHERE },
+      include: [{ model: Student, as: "student", attributes: ["id", "guardian_id"] }],
+    });
+
+    if (!leave) {
+      return res.status(404).json({ success: false, message: "Transport leave request not found." });
+    }
+    if (!leave.student || leave.student.guardian_id !== userId) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: You can only delete transport leave requests for your own children.",
+      });
+    }
+    if (leave.status === "accepted") {
+      return res.status(400).json({
+        success: false,
+        message: "Accepted transport leave cannot be deleted.",
+      });
+    }
+
+    await leave.update({ trash: true, deletedAt: new Date() });
+
+    return res.status(200).json({
+      success: true,
+      message: "Transport leave request deleted successfully.",
+      data: { id: leave.id, deleted: true },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error deleting parent transport leave:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+// ---------------- Transport Staff (Driver) Leave Handlers ----------------
+
+const getDriverTransportLeaves = async (req, res) => {
+  try {
+    const userId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const page = toIntOrUndefined(req.query.page) || 1;
+    const limit = toIntOrUndefined(req.query.limit) || 10;
+    const offset = (page - 1) * limit;
+    const filterRouteId = toIntOrUndefined(req.query.route_id);
+    const filterStudentId = toIntOrUndefined(req.query.student_id);
+    const { date, trip_type, status } = req.query;
+
+    if (date && !isValidDateStr(date)) {
+      return res.status(400).json({ success: false, message: "Invalid date." });
+    }
+    if(!filterRouteId){
+      return res.status(400).json({ success: false, message: "route_id is required." });
+    }
+    const assignedRoutes = await Routes.findAll({
+      where: { driver_id: userId, school_id: schoolId, trash: false },
+      attributes: ["id", "route_name", "type", "pickId"],
+    });
+    const assignedRouteIds = assignedRoutes.map((r) => r.id);
+
+    if (filterRouteId && !assignedRouteIds.includes(filterRouteId)) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: You are not assigned to the requested route.",
+      });
+    }
+
+    if (assignedRouteIds.length === 0) {
+      return res.status(200).json({
+        success: true,
+        message: "Transport leave requests fetched successfully.",
+        pagination: { total: 0, page, limit, totalPages: 0 },
+        data: [],
+      });
+    }
+
+    const targetRouteIds = filterRouteId ? [filterRouteId] : assignedRouteIds;
+    const routeStudents = await Student.findAll({
+      where: {
+        school_id: schoolId,
+        trash: false,
+        [Op.or]: [
+          { route_id: { [Op.in]: targetRouteIds } },
+          { drop_route_id: { [Op.in]: targetRouteIds } },
+        ],
+      },
+      attributes: ["id"],
+    });
+    const routeStudentIds = routeStudents.map((s) => s.id);
+
+    if (routeStudentIds.length === 0 || (filterStudentId && !routeStudentIds.includes(filterStudentId))) {
+      return res.status(200).json({
+        success: true,
+        message: "Transport leave requests fetched successfully.",
+        totalcontent: 0,
+        totalPages:0,
+        currentPage: page,
+        data: [],
+      });
+    }
+
+    const where = {
+      school_id: schoolId,
+      ...ACTIVE_TRANSPORT_LEAVE_WHERE,
+      student_id: filterStudentId ? filterStudentId : { [Op.in]: routeStudentIds },
+    };
+    if (date) where.leave_date = date;
+    if (trip_type) where.trip_type = trip_type;
+    if (status) where.status = status;
+
+    const { count, rows } = await TransportLeave.findAndCountAll({
+      where,
+      include: [
+        {
+          model: Student,
+          as: "student",
+          attributes: ["id", "full_name", "reg_no", "class_id", "guardian_id", "route_id", "drop_route_id"],
+          include: [
+            { model: Class, attributes: ["id", "classname", "division"], required: false },
+            { model: Routes, as: "routes", attributes: ["id", "route_name", "type"], required: false },
+            { model: Routes, as: "dropRoute", attributes: ["id", "route_name", "type"], required: false },
+            {
+              model: User,
+              attributes: ["id", "name", "phone"],
+              required: false,
+              include: [
+                { model: Guardian, attributes: ["guardian_name", "guardian_contact"], required: false },
+              ],
+            },
+          ],
+        },
+      ],
+      order: [
+        [
+          Sequelize.literal(
+            "CASE WHEN `TransportLeave`.`status` = 'pending' THEN 0 WHEN `TransportLeave`.`status` = 'accepted' THEN 1 ELSE 2 END"
+          ),
+          "ASC",
+        ],
+        ["leave_date", "ASC"],
+        ["createdAt", "DESC"],
+      ],
+      limit,
+      offset,
+      distinct: true,
+    });
+
+    const data = rows.map((row) => {
+      const student = row.student;
+      const cls = student?.Class || null;
+      const parentUser = student?.User || null;
+      const guardianProfile = parentUser?.Guardian || null;
+      const route = getStudentRouteForTrip(student, row.trip_type);
+
+      return {
+        id: row.id,
+        student_id: row.student_id,
+        student_name: student ? student.full_name : null,
+        admission_number: student ? student.reg_no : null,
+        class_name: cls ? cls.classname : null,
+        division: cls ? cls.division : null,
+        parent_contact: {
+          name: guardianProfile?.guardian_name || parentUser?.name || null,
+          phone: guardianProfile?.guardian_contact || parentUser?.phone || null,
+        },
+        route_id: route ? route.id : null,
+        route_name: route ? route.route_name : null,
+        leave_date: row.leave_date,
+        trip_type: row.trip_type,
+        reason: row.reason,
+        status: row.status,
+        staff_remarks: row.staff_remarks,
+        created_at: row.createdAt,
+        reviewed_at: row.reviewedAt,
+      };
+    });
+
+    const totalPages = Math.ceil(count / limit);
+    return res.status(200).json({
+      success: true,
+      totalcontent: count,
+      totalPages,
+      currentPage: page,
+      data,
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error listing driver transport leaves:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const reviewDriverTransportLeave = async (req, res, targetStatus) => {
+  try {
+    const userId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const leaveId = toIntOrUndefined(req.params.id);
+    const staffRemarks = req.body.staff_remarks;
+
+    const assignedRoutes = await Routes.findAll({
+      where: { driver_id: userId, school_id: schoolId, trash: false },
+      attributes: ["id"],
+    });
+    const assignedRouteIds = assignedRoutes.map((r) => r.id);
+
+    let outcome;
+    try {
+      outcome = await schoolSequelize.transaction(async (transaction) => {
+        const leave = await TransportLeave.findOne({
+          where: { id: leaveId, school_id: schoolId, ...ACTIVE_TRANSPORT_LEAVE_WHERE },
+          lock: transaction.LOCK ? transaction.LOCK.UPDATE : undefined,
+          transaction,
+        });
+
+        if (!leave) {
+          return { statusCode: 404, message: "Transport leave request not found." };
+        }
+
+        const student = await Student.findOne({
+          where: { id: leave.student_id, school_id: schoolId, trash: false },
+          attributes: ["id", "full_name", "guardian_id", "route_id", "drop_route_id"],
+          transaction,
+        });
+
+        if (!isDriverAuthorizedForTransportLeave(assignedRouteIds, leave, student)) {
+          return {
+            statusCode: 403,
+            message: "Forbidden: You are not assigned to this student's transport route.",
+          };
+        }
+
+        if (leave.status !== "pending") {
+          if (targetStatus === "accepted" && leave.status === "accepted") {
+            return { statusCode: 409, message: "Transport leave request has already been accepted." };
+          }
+          return {
+            statusCode: 400,
+            message: `Only pending transport leave requests can be ${targetStatus}. Current status: ${leave.status}.`,
+          };
+        }
+
+        await leave.update(
+          {
+            status: targetStatus,
+            reviewed_by: userId,
+            reviewedAt: new Date(),
+            staff_remarks: staffRemarks !== undefined ? staffRemarks : leave.staff_remarks,
+          },
+          { transaction }
+        );
+
+        return { leave, student };
+      });
+    } catch (txError) {
+      throw txError;
+    }
+
+    if (outcome.statusCode) {
+      return res.status(outcome.statusCode).json({ success: false, message: outcome.message });
+    }
+
+    await notifyParentOnTransportLeaveStatus(outcome.leave, outcome.student, targetStatus);
+
+    return res.status(200).json({
+      success: true,
+      message: `Transport leave request ${targetStatus} successfully.`,
+      data: {
+        id: outcome.leave.id,
+        student_id: outcome.leave.student_id,
+        leave_date: outcome.leave.leave_date,
+        trip_type: outcome.leave.trip_type,
+        reason: outcome.leave.reason,
+        status: outcome.leave.status,
+        reviewed_by: outcome.leave.reviewed_by,
+        reviewed_at: outcome.leave.reviewedAt,
+        staff_remarks: outcome.leave.staff_remarks,
+        updated_at: outcome.leave.updatedAt,
+      },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, `Error reviewing transport leave (${targetStatus}):`, error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const acceptTransportLeave = (req, res) => reviewDriverTransportLeave(req, res, "accepted");
+const rejectTransportLeave = (req, res) => reviewDriverTransportLeave(req, res, "rejected");
+
+const checkStudentTransportLeave = async (req, res) => {
+  try {
+    const userId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const studentId = toIntOrUndefined(req.params.studentId);
+    const { date, trip_type = null } = req.query;
+
+    if (!isValidDateStr(date)) {
+      return res.status(400).json({ success: false, message: "Invalid date." });
+    }
+
+    const assignedRoutes = await Routes.findAll({
+      where: { driver_id: userId, school_id: schoolId, trash: false },
+      attributes: ["id"],
+    });
+    const assignedRouteIds = assignedRoutes.map((r) => r.id);
+
+    const student = await Student.findOne({
+      where: { id: studentId, school_id: schoolId, trash: false },
+      attributes: ["id", "full_name", "route_id", "drop_route_id"],
+    });
+    if (!student) {
+      return res.status(404).json({ success: false, message: "Student not found." });
+    }
+
+    const studentOnAssignedRoute =
+      (student.route_id && assignedRouteIds.includes(student.route_id)) ||
+      (student.drop_route_id && assignedRouteIds.includes(student.drop_route_id));
+    if (!studentOnAssignedRoute) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: This student is not assigned to any of your routes.",
+      });
+    }
+
+    const leave = await TransportLeave.findOne({
+      where: {
+        school_id: schoolId,
+        student_id: studentId,
+        leave_date: date,
+        status: { [Op.in]: ["pending", "accepted"] },
+        ...ACTIVE_TRANSPORT_LEAVE_WHERE,
+      },
+      attributes: ["id", "student_id", "leave_date", "trip_type", "status", "reason"],
+    });
+
+    if (!leave || (trip_type && !tripCoversRequested(leave.trip_type, trip_type))) {
+      return res.status(200).json({ success: true, has_leave: false, data: null });
+    }
+
+    return res.status(200).json({
+      success: true,
+      has_leave: true,
+      data: {
+        id: leave.id,
+        student_id: leave.student_id,
+        leave_date: leave.leave_date,
+        trip_type: leave.trip_type,
+        status: leave.status,
+        applies_to_pickup: leave.trip_type === "pickup" || leave.trip_type === "both",
+        applies_to_dropoff: leave.trip_type === "dropoff" || leave.trip_type === "both",
+      },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error checking student transport leave:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const getDailyRouteTransportLeaveSummary = async (req, res) => {
+  try {
+    const userId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const date = req.query.date || moment().format("YYYY-MM-DD");
+    const parsedRouteId = toIntOrUndefined(req.query.route_id);
+
+    if (!isValidDateStr(date)) {
+      return res.status(400).json({ success: false, message: "Invalid date." });
+    }
+
+    const assignedRoutes = await Routes.findAll({
+      where: { driver_id: userId, school_id: schoolId, trash: false },
+      attributes: ["id", "route_name", "type", "pickId"],
+    });
+    const targetRoute = assignedRoutes.find((r) => r.id === parsedRouteId);
+    if (!targetRoute) {
+      return res.status(403).json({
+        success: false,
+        message: "Forbidden: You are not assigned to the requested route.",
+      });
+    }
+
+    const studentWhere =
+      targetRoute.type === "DROP"
+        ? { school_id: schoolId, trash: false, status: "active", drop_route_id: parsedRouteId }
+        : {
+            school_id: schoolId,
+            trash: false,
+            status: "active",
+            [Op.or]: [{ route_id: parsedRouteId }, { drop_route_id: parsedRouteId }],
+          };
+
+    const students = await Student.findAll({
+      where: studentWhere,
+      attributes: ["id", "route_id", "drop_route_id", "one_way"],
+    });
+
+    const uniqueStudentsMap = new Map();
+    for (const s of students) uniqueStudentsMap.set(s.id, s);
+    const uniqueStudents = Array.from(uniqueStudentsMap.values());
+    const studentIds = uniqueStudents.map((s) => s.id);
+
+    const leaves =
+      studentIds.length > 0
+        ? await TransportLeave.findAll({
+            where: {
+              school_id: schoolId,
+              student_id: { [Op.in]: studentIds },
+              leave_date: date,
+              ...ACTIVE_TRANSPORT_LEAVE_WHERE,
+            },
+            attributes: ["id", "student_id", "trip_type", "status"],
+          })
+        : [];
+
+    const leaveByStudentId = new Map();
+    for (const l of leaves) leaveByStudentId.set(l.student_id, l);
+
+    let acceptedCount = 0;
+    let pendingCount = 0;
+    let rejectedCount = 0;
+    let expectedPickup = 0;
+    let expectedDropoff = 0;
+    let bothTripsStudents = 0;
+    const acceptedBreakdown = { pickup: 0, dropoff: 0, both: 0 };
+
+    for (const student of uniqueStudents) {
+      const leave = leaveByStudentId.get(student.id);
+      if (leave) {
+        if (leave.status === "accepted") {
+          acceptedCount += 1;
+          if (acceptedBreakdown[leave.trip_type] !== undefined) {
+            acceptedBreakdown[leave.trip_type] += 1;
+          }
+        } else if (leave.status === "pending") {
+          pendingCount += 1;
+        } else if (leave.status === "rejected") {
+          rejectedCount += 1;
+        }
+      }
+
+      let normalPickup = false;
+      let normalDropoff = false;
+      if (targetRoute.type === "DROP") {
+        normalDropoff = student.drop_route_id === parsedRouteId;
+      } else {
+        normalPickup = student.route_id === parsedRouteId;
+        normalDropoff =
+          student.drop_route_id === parsedRouteId ||
+          (!student.drop_route_id && student.route_id === parsedRouteId && !student.one_way);
+      }
+
+      const acceptedLeave = leave && leave.status === "accepted" ? leave : null;
+      const excludedFromPickup =
+        acceptedLeave && (acceptedLeave.trip_type === "pickup" || acceptedLeave.trip_type === "both");
+      const excludedFromDropoff =
+        acceptedLeave && (acceptedLeave.trip_type === "dropoff" || acceptedLeave.trip_type === "both");
+
+      const willPickup = normalPickup && !excludedFromPickup;
+      const willDropoff = normalDropoff && !excludedFromDropoff;
+
+      if (willPickup) expectedPickup += 1;
+      if (willDropoff) expectedDropoff += 1;
+      if (willPickup && willDropoff) bothTripsStudents += 1;
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Daily route transport leave summary fetched successfully.",
+      data: {
+        date,
+        route_id: targetRoute.id,
+        route_name: targetRoute.route_name,
+        route_type: targetRoute.type,
+        total_students: uniqueStudents.length,
+        accepted_transport_leaves: acceptedCount,
+        accepted_breakdown: acceptedBreakdown,
+        pending_transport_leaves: pendingCount,
+        rejected_transport_leaves: rejectedCount,
+        expected_pickup_students: expectedPickup,
+        expected_dropoff_students: expectedDropoff,
+        both_trips_students: bothTripsStudents,
+      },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error getting daily route summary:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+// --------------------- Admin Transport Leave Handlers ---------------------
+
+const getAdminTransportLeaves = async (req, res) => {
+  try {
+    const schoolId = req.user.school_id;
+    const page = toIntOrUndefined(req.query.page) || 1;
+    const limit = toIntOrUndefined(req.query.limit) || 10;
+    const offset = (page - 1) * limit;
+    const filterStudentId = toIntOrUndefined(req.query.student_id);
+    const filterRouteId = toIntOrUndefined(req.query.route_id);
+    const { from_date, to_date, status, trip_type } = req.query;
+
+    if (from_date && !isValidDateStr(from_date)) {
+      return res.status(400).json({ success: false, message: "Invalid from_date." });
+    }
+    if (to_date && !isValidDateStr(to_date)) {
+      return res.status(400).json({ success: false, message: "Invalid to_date." });
+    }
+
+    const where = { school_id: schoolId, ...ACTIVE_TRANSPORT_LEAVE_WHERE };
+    if (filterRouteId) {
+      const routeStudents = await Student.findAll({
+        where: {
+          school_id: schoolId,
+          trash: false,
+          [Op.or]: [{ route_id: filterRouteId }, { drop_route_id: filterRouteId }],
+        },
+        attributes: ["id"],
+      });
+      const routeStudentIds = routeStudents.map((s) => s.id);
+      if (routeStudentIds.length === 0 || (filterStudentId && !routeStudentIds.includes(filterStudentId))) {
+        return res.status(200).json({
+          success: true,
+          message: "Transport leave requests fetched successfully.",
+          pagination: { total: 0, page, limit, totalPages: 0 },
+          data: [],
+        });
+      }
+      where.student_id = filterStudentId ? filterStudentId : { [Op.in]: routeStudentIds };
+    } else if (filterStudentId) {
+      where.student_id = filterStudentId;
+    }
+    if (status) where.status = status;
+    if (trip_type) where.trip_type = trip_type;
+    if (from_date && to_date) {
+      where.leave_date = { [Op.between]: [from_date, to_date] };
+    } else if (from_date) {
+      where.leave_date = { [Op.gte]: from_date };
+    } else if (to_date) {
+      where.leave_date = { [Op.lte]: to_date };
+    }
+
+    const { count, rows } = await TransportLeave.findAndCountAll({
+      where,
+      include: [
+        {
+          model: Student,
+          as: "student",
+          attributes: ["id", "full_name", "reg_no", "route_id", "drop_route_id"],
+          include: [
+            { model: Class, attributes: ["id", "classname", "division"], required: false },
+            { model: Routes, as: "routes", attributes: ["id", "route_name", "type"], required: false },
+            { model: Routes, as: "dropRoute", attributes: ["id", "route_name", "type"], required: false },
+          ],
+        },
+        { model: User, as: "creator", attributes: ["id", "name", "phone", "role"] },
+        { model: User, as: "reviewer", attributes: ["id", "name", "phone", "role"], required: false },
+      ],
+      order: [
+        ["leave_date", "DESC"],
+        ["createdAt", "DESC"],
+      ],
+      limit,
+      offset,
+      distinct: true,
+    });
+
+    const data = rows.map((row) => {
+      const route = getStudentRouteForTrip(row.student, row.trip_type);
+      return {
+        id: row.id,
+        student_id: row.student_id,
+        student_name: row.student ? row.student.full_name : null,
+        admission_number: row.student ? row.student.reg_no : null,
+        class_name: row.student?.Class?.classname || null,
+        division: row.student?.Class?.division || null,
+        route_id: route ? route.id : null,
+        route_name: route ? route.route_name : null,
+        leave_date: row.leave_date,
+        trip_type: row.trip_type,
+        reason: row.reason,
+        status: row.status,
+        staff_remarks: row.staff_remarks,
+        created_by: row.creator || null,
+        reviewed_by: row.reviewer || null,
+        created_at: row.createdAt,
+        reviewed_at: row.reviewedAt,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      message: "Transport leave requests fetched successfully.",
+      pagination: { total: count, page, limit, totalPages: Math.ceil(count / limit) },
+      data,
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error listing admin transport leaves:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const getAdminTransportLeaveById = async (req, res) => {
+  try {
+    const schoolId = req.user.school_id;
+    const leaveId = toIntOrUndefined(req.params.id);
+
+    const leave = await TransportLeave.findOne({
+      where: { id: leaveId, school_id: schoolId, ...ACTIVE_TRANSPORT_LEAVE_WHERE },
+      include: [
+        {
+          model: Student,
+          as: "student",
+          attributes: ["id", "full_name", "reg_no", "roll_number", "route_id", "drop_route_id"],
+          include: [
+            { model: Class, attributes: ["id", "classname", "division"], required: false },
+            { model: Routes, as: "routes", attributes: ["id", "route_name", "type", "driver_id", "vehicle_id"], required: false },
+            { model: Routes, as: "dropRoute", attributes: ["id", "route_name", "type", "driver_id", "vehicle_id"], required: false },
+            {
+              model: User,
+              attributes: ["id", "name", "phone", "email"],
+              required: false,
+              include: [
+                {
+                  model: Guardian,
+                  attributes: ["guardian_name", "guardian_contact", "guardian_email", "guardian_relation"],
+                  required: false,
+                },
+              ],
+            },
+          ],
+        },
+        { model: User, as: "creator", attributes: ["id", "name", "phone", "role"] },
+        { model: User, as: "reviewer", attributes: ["id", "name", "phone", "role"], required: false },
+      ],
+    });
+
+    if (!leave) {
+      return res.status(404).json({ success: false, message: "Transport leave request not found." });
+    }
+
+    const parentUser = leave.student?.User || null;
+    const guardianProfile = parentUser?.Guardian || null;
+    const studentRoute = getStudentRouteForTrip(leave.student, leave.trip_type);
+
+    return res.status(200).json({
+      success: true,
+      message: "Transport leave details fetched successfully.",
+      data: {
+        id: leave.id,
+        student: leave.student
+          ? {
+              id: leave.student.id,
+              full_name: leave.student.full_name,
+              admission_number: leave.student.reg_no,
+              roll_number: leave.student.roll_number,
+              class_name: leave.student.Class?.classname || null,
+              division: leave.student.Class?.division || null,
+            }
+          : null,
+        parent: parentUser
+          ? {
+              user_id: parentUser.id,
+              name: guardianProfile?.guardian_name || parentUser.name,
+              phone: guardianProfile?.guardian_contact || parentUser.phone,
+              email: guardianProfile?.guardian_email || parentUser.email,
+              relation: guardianProfile?.guardian_relation || null,
+            }
+          : null,
+        route: studentRoute
+          ? {
+              id: studentRoute.id,
+              route_name: studentRoute.route_name,
+              type: studentRoute.type,
+              driver_id: studentRoute.driver_id,
+              vehicle_id: studentRoute.vehicle_id,
+            }
+          : null,
+        leave_date: leave.leave_date,
+        trip_type: leave.trip_type,
+        reason: leave.reason,
+        status: leave.status,
+        staff_remarks: leave.staff_remarks,
+        created_by: leave.creator || null,
+        created_at: leave.createdAt,
+        reviewed_by: leave.reviewer || null,
+        reviewed_at: leave.reviewedAt,
+        updated_at: leave.updatedAt,
+      },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error fetching admin transport leave:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const updateAdminTransportLeave = async (req, res) => {
+  try {
+    const adminUserId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const leaveId = toIntOrUndefined(req.params.id);
+    const payload = req.body;
+
+    let statusChangedTo = null;
+    let studentForNotification = null;
+
+    const outcome = await schoolSequelize.transaction(async (transaction) => {
+      const leave = await TransportLeave.findOne({
+        where: { id: leaveId, school_id: schoolId, ...ACTIVE_TRANSPORT_LEAVE_WHERE },
+        lock: transaction.LOCK ? transaction.LOCK.UPDATE : undefined,
+        transaction,
+      });
+
+      if (!leave) {
+        return { statusCode: 404, message: "Transport leave request not found." };
+      }
+
+      const nextStudentId =
+        payload.student_id !== undefined ? toIntOrUndefined(payload.student_id) : leave.student_id;
+      const nextDate = payload.leave_date !== undefined ? payload.leave_date : leave.leave_date;
+      const nextTripType = payload.trip_type !== undefined ? payload.trip_type : leave.trip_type;
+
+      if (payload.leave_date !== undefined && !isValidDateStr(nextDate)) {
+        return { statusCode: 400, message: "Invalid leave_date." };
+      }
+
+      const student = await Student.findOne({
+        where: { id: nextStudentId, school_id: schoolId, trash: false },
+        attributes: ["id", "full_name", "guardian_id", "route_id", "drop_route_id"],
+        transaction,
+      });
+      if (!student) {
+        return { statusCode: 404, message: "Student not found." };
+      }
+      studentForNotification = student;
+
+      const resolved = await resolveStudentRouteForLeave(student, nextTripType, schoolId);
+      if (resolved.error) {
+        return { statusCode: resolved.statusCode, message: resolved.error };
+      }
+
+      if (nextStudentId !== leave.student_id || nextDate !== leave.leave_date) {
+        const duplicate = await TransportLeave.findOne({
+          where: {
+            student_id: nextStudentId,
+            leave_date: nextDate,
+            id: { [Op.ne]: leave.id },
+            ...ACTIVE_TRANSPORT_LEAVE_WHERE,
+          },
+          transaction,
+        });
+        if (duplicate) {
+          return {
+            statusCode: 409,
+            message:
+              "An active transport leave request already exists for this student on the selected date.",
+          };
+        }
+      }
+
+      const updateFields = {
+        student_id: nextStudentId,
+        leave_date: nextDate,
+        trip_type: nextTripType,
+        reason: payload.reason !== undefined ? payload.reason : leave.reason,
+        staff_remarks:
+          payload.staff_remarks !== undefined ? payload.staff_remarks : leave.staff_remarks,
+        updatedAt: new Date(),
+      };
+
+      if (payload.status !== undefined && payload.status !== leave.status) {
+        updateFields.status = payload.status;
+        updateFields.reviewed_by = adminUserId;
+        updateFields.reviewedAt = new Date();
+        statusChangedTo = payload.status;
+      }
+
+      try {
+        await leave.update(updateFields, { transaction });
+      } catch (err) {
+        if (err.name === "SequelizeUniqueConstraintError") {
+          return {
+            statusCode: 409,
+            message:
+              "An active transport leave request already exists for this student on the selected date.",
+          };
+        }
+        throw err;
+      }
+
+      return { leave };
+    });
+
+    if (outcome.statusCode) {
+      return res.status(outcome.statusCode).json({ success: false, message: outcome.message });
+    }
+
+    if (statusChangedTo) {
+      await notifyParentOnTransportLeaveStatus(outcome.leave, studentForNotification, statusChangedTo);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Transport leave request updated successfully.",
+      data: {
+        id: outcome.leave.id,
+        student_id: outcome.leave.student_id,
+        leave_date: outcome.leave.leave_date,
+        trip_type: outcome.leave.trip_type,
+        reason: outcome.leave.reason,
+        status: outcome.leave.status,
+        reviewed_by: outcome.leave.reviewed_by,
+        reviewed_at: outcome.leave.reviewedAt,
+        staff_remarks: outcome.leave.staff_remarks,
+        updated_at: outcome.leave.updatedAt,
+      },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error updating admin transport leave:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const deleteAdminTransportLeave = async (req, res) => {
+  try {
+    const schoolId = req.user.school_id;
+    const leaveId = toIntOrUndefined(req.params.id);
+
+    const leave = await TransportLeave.findOne({
+      where: { id: leaveId, school_id: schoolId, ...ACTIVE_TRANSPORT_LEAVE_WHERE },
+    });
+    if (!leave) {
+      return res.status(404).json({ success: false, message: "Transport leave request not found." });
+    }
+
+    await leave.update({ trash: true, deletedAt: new Date() });
+
+    return res.status(200).json({
+      success: true,
+      message: "Transport leave request deleted successfully.",
+      data: { id: leave.id, deleted: true },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error deleting admin transport leave:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
+const changeAdminTransportLeaveStatus = async (req, res) => {
+  try {
+    const adminUserId = req.user.user_id;
+    const schoolId = req.user.school_id;
+    const leaveId = toIntOrUndefined(req.params.id);
+    const { status, staff_remarks } = req.body;
+
+    const outcome = await schoolSequelize.transaction(async (transaction) => {
+      const leave = await TransportLeave.findOne({
+        where: { id: leaveId, school_id: schoolId, ...ACTIVE_TRANSPORT_LEAVE_WHERE },
+        lock: transaction.LOCK ? transaction.LOCK.UPDATE : undefined,
+        transaction,
+      });
+
+      if (!leave) {
+        return { statusCode: 404, message: "Transport leave request not found." };
+      }
+
+      const student = await Student.findOne({
+        where: { id: leave.student_id, school_id: schoolId, trash: false },
+        attributes: ["id", "full_name", "guardian_id"],
+        transaction,
+      });
+
+      await leave.update(
+        {
+          status,
+          reviewed_by: adminUserId,
+          reviewedAt: new Date(),
+          staff_remarks: staff_remarks !== undefined ? staff_remarks : leave.staff_remarks,
+        },
+        { transaction }
+      );
+
+      return { leave, student };
+    });
+
+    if (outcome.statusCode) {
+      return res.status(outcome.statusCode).json({ success: false, message: outcome.message });
+    }
+
+    await notifyParentOnTransportLeaveStatus(outcome.leave, outcome.student, status);
+
+    return res.status(200).json({
+      success: true,
+      message: "Transport leave status updated successfully.",
+      data: {
+        id: outcome.leave.id,
+        student_id: outcome.leave.student_id,
+        leave_date: outcome.leave.leave_date,
+        trip_type: outcome.leave.trip_type,
+        reason: outcome.leave.reason,
+        status: outcome.leave.status,
+        reviewed_by: outcome.leave.reviewed_by,
+        reviewed_at: outcome.leave.reviewedAt,
+        staff_remarks: outcome.leave.staff_remarks,
+        updated_at: outcome.leave.updatedAt,
+      },
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error changing admin transport leave status:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
+
 module.exports = {
   getDriverById,
   updateDriverById,
@@ -2896,6 +4339,22 @@ module.exports = {
 
   getTodayTransportationByStudentId,
   getLivelocationLastDataWIthRouteId,
+
+  // Transport Leave Management
+  createTransportLeave,
+  getParentTransportLeaves,
+  updateParentTransportLeave,
+  deleteParentTransportLeave,
+  getDriverTransportLeaves,
+  acceptTransportLeave,
+  rejectTransportLeave,
+  checkStudentTransportLeave,
+  getDailyRouteTransportLeaveSummary,
+  getAdminTransportLeaves,
+  getAdminTransportLeaveById,
+  updateAdminTransportLeave,
+  deleteAdminTransportLeave,
+  changeAdminTransportLeaveStatus,
 };
 
 
