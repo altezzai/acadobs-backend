@@ -3502,7 +3502,16 @@ const getDriverTransportLeaves = async (req, res) => {
       student_id: filterStudentId ? filterStudentId : { [Op.in]: routeStudentIds },
     };
     if (date) where.leave_date = date;
-    if (trip_type) where.trip_type = trip_type;
+    if (trip_type) {
+      const normalizedTripType = String(trip_type).trim().toLowerCase();
+      if (normalizedTripType === "pickup") {
+        where.trip_type = { [Op.in]: ["pickup", "both"] };
+      } else if (normalizedTripType === "dropoff") {
+        where.trip_type = { [Op.in]: ["dropoff", "both"] };
+      } else if (normalizedTripType !== "both") {
+        where.trip_type = normalizedTripType;
+      }
+    }
     if (status) where.status = status;
 
     const { count, rows } = await TransportLeave.findAndCountAll({
@@ -3585,7 +3594,103 @@ const getDriverTransportLeaves = async (req, res) => {
     return res.status(500).json({ success: false, message: "Internal server error" });
   }
 };
+const getTransportLeaveByStopIdForDriver = async (req, res) => {
+  try {
+    const schoolId = req.user.school_id;
+    const filterStopId = toIntOrUndefined(req.query.stop_id);
+    const date = req.query.date || moment().format("YYYY-MM-DD");
+    const {  trip_type, status } = req.query;
 
+    if (date && !isValidDateStr(date)) {
+      return res.status(400).json({ success: false, message: "Invalid date." });
+    }
+    if(!filterStopId && !trip_type){
+      return res.status(400).json({ success: false, message: "stop_id & trip_type are required." });
+    }
+    const stopStudents = await Student.findAll({
+      where: {
+        school_id: schoolId,
+        trash: false,
+        stop_id:filterStopId,
+      },
+      attributes: ["id"],
+    });
+    const stopStudentIds = stopStudents.map((s) => s.id);
+
+    if (stopStudentIds.length === 0 ) {
+      return res.status(200).json({
+        success: true,
+        message: "Transport leave requests fetched successfully.",
+        data: [],
+      });
+    }
+
+    const where = {
+      school_id: schoolId,
+      ...ACTIVE_TRANSPORT_LEAVE_WHERE,
+      student_id: { [Op.in]: stopStudentIds },
+    };
+    if (date) where.leave_date = date;
+    if (trip_type) {
+      const normalizedTripType = String(trip_type).trim().toLowerCase();
+      if (normalizedTripType === "pickup") {
+        where.trip_type = { [Op.in]: ["pickup", "both"] };
+      } else if (normalizedTripType === "dropoff") {
+        where.trip_type = { [Op.in]: ["dropoff", "both"] };
+      } else if (normalizedTripType !== "both") {
+        where.trip_type = normalizedTripType;
+      }
+    }
+    if (status) where.status = status;
+
+    const rows = await TransportLeave.findAll({
+      where,
+      include: [
+        {
+          model: Student,
+          as: "student",
+          attributes: ["id", "full_name", "reg_no", "class_id", "guardian_id", "route_id", "drop_route_id"],
+        },
+      ],
+      order: [
+        [
+          Sequelize.literal(
+            "CASE WHEN `TransportLeave`.`status` = 'pending' THEN 0 WHEN `TransportLeave`.`status` = 'accepted' THEN 1 ELSE 2 END"
+          ),
+          "ASC",
+        ],
+        ["leave_date", "ASC"],
+        ["createdAt", "DESC"],
+      ],
+      distinct: true,
+    });
+
+    const data = rows.map((row) => {
+      const student = row.student;
+      return {
+        id: row.id,
+        student_id: row.student_id,
+        student_name: student ? student.full_name : null,
+        admission_number: student ? student.reg_no : null,
+        leave_date: row.leave_date,
+        trip_type: row.trip_type,
+        reason: row.reason,
+        status: row.status,
+        staff_remarks: row.staff_remarks,
+        created_at: row.createdAt,
+        reviewed_at: row.reviewedAt,
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      data,
+    });
+  } catch (error) {
+    logger.error("role:", req.user?.role, "userId:", req.user?.user_id, "Error listing driver transport leaves:", error);
+    return res.status(500).json({ success: false, message: "Internal server error" });
+  }
+};
 const reviewDriverTransportLeave = async (req, res, targetStatus) => {
   try {
     const userId = req.user.user_id;
@@ -4356,11 +4461,14 @@ module.exports = {
   getParentTransportLeaves,
   updateParentTransportLeave,
   deleteParentTransportLeave,
+
   getDriverTransportLeaves,
+  getTransportLeaveByStopIdForDriver,
   acceptTransportLeave,
   rejectTransportLeave,
   checkStudentTransportLeave,
   getDailyRouteTransportLeaveSummary,
+
   getAdminTransportLeaves,
   getAdminTransportLeaveById,
   updateAdminTransportLeave,

@@ -65,6 +65,18 @@ router.get(
   // validate,
   trackerController.getDriverTransportLeaves
 );
+router.get(
+  "/getTransportLeaveByStopIdForDriver",
+  [
+    query("stop_id").isInt({ min: 1 }).toInt(),
+    query("date").optional().isString().trim().matches(/^\d{4}-\d{2}-\d{2}$/),,
+    query("trip_type").optional().isString().trim().isIn(["pickup", "dropoff", "both"]),
+    query("status").optional().isString().trim().isIn(["pending", "accepted", "rejected"]),
+ 
+  ],
+  // validate,
+  trackerController.getTransportLeaveByStopIdForDriver
+);
 router.patch(
   "/transportLeaves/:id/accept",
   [
