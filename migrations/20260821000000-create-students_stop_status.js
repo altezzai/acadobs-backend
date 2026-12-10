@@ -37,7 +37,8 @@ module.exports = {
           "picked",
           "not_picked",
           "dropped",
-          "not_dropped"
+          "not_dropped",
+          "leave"
         ),
         defaultValue: "not_picked",
         allowNull: false,

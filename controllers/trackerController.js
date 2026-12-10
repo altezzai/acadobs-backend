@@ -1314,14 +1314,16 @@ const updateStopandStudent = async (req, res) => {try {
     latitude,
     longitude,
     student_ids,
+    leave_student_ids = [],
   } = req.body;
 
   if (
     !stop_id || !latitude || !longitude ||
-    !Array.isArray(student_ids) 
+    !Array.isArray(student_ids) ||
+    !Array.isArray(leave_student_ids)
   ) {
     return res.status(400).json({
-      message: "stop_id, latitude, longitude and student_ids array are required",
+      message: "stop_id, latitude, longitude and student_ids array are required (leave_student_ids must be an array if provided)",
     });
   }
 
@@ -1353,7 +1355,6 @@ const updateStopandStudent = async (req, res) => {try {
       message: "Stop not found",
     });
   }
-
   const activeRoute = await Routes.findOne({
     where: {
       school_id,
@@ -1402,6 +1403,9 @@ const updateStopandStudent = async (req, res) => {try {
   const selectedStudentIds = new Set(
     student_ids.map((id) => String(id))
   );
+  const leaveStudentIds = new Set(
+    leave_student_ids.map((id) => String(id))
+  );
   const existingLiveLocations = await LiveLocation.findOne({
     where: {
       route_id,
@@ -1426,16 +1430,23 @@ const updateStopandStudent = async (req, res) => {try {
   });
 
   const studentStatuses = stopStudents.map((student) => {
-    const isSelected = selectedStudentIds.has(
-      String(student.id)
-    );
+    const studentId = String(student.id);
+    const isOnLeave = leaveStudentIds.has(studentId);
+    const isSelected = selectedStudentIds.has(studentId);
+
+    let status;
+    if (isOnLeave) {
+      status = "leave";
+    } else if (isSelected) {
+      status = successStatus;
+    } else {
+      status = failedStatus;
+    }
 
     return {
       livelocation_id: liveLocation.id,
       student_id: student.id,
-      status: isSelected
-        ? successStatus
-        : failedStatus,
+      status,
     };
   });
 

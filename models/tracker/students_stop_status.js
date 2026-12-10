@@ -26,7 +26,8 @@ const StudentsStopStatus = schoolSequelize.define(
         "picked",
         "not_picked",
         "dropped",
-        "not_dropped"
+        "not_dropped",
+        "leave"
       ),
       allowNull: false,
     },
