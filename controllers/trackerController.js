@@ -3506,8 +3506,8 @@ const getDriverTransportLeaves = async (req, res) => {
       const normalizedTripType = String(trip_type).trim().toLowerCase();
       if (normalizedTripType === "pickup") {
         where.trip_type = { [Op.in]: ["pickup", "both"] };
-      } else if (normalizedTripType === "dropoff") {
-        where.trip_type = { [Op.in]: ["dropoff", "both"] };
+      } else if (normalizedTripType === "drop") {
+        where.trip_type = { [Op.in]: ["drop", "both"] };
       } else if (normalizedTripType !== "both") {
         where.trip_type = normalizedTripType;
       }
@@ -3635,8 +3635,8 @@ const getTransportLeaveByStopIdForDriver = async (req, res) => {
       const normalizedTripType = String(trip_type).trim().toLowerCase();
       if (normalizedTripType === "pickup") {
         where.trip_type = { [Op.in]: ["pickup", "both"] };
-      } else if (normalizedTripType === "dropoff") {
-        where.trip_type = { [Op.in]: ["dropoff", "both"] };
+      } else if (normalizedTripType === "drop") {
+        where.trip_type = { [Op.in]: ["drop", "both"] };
       } else if (normalizedTripType !== "both") {
         where.trip_type = normalizedTripType;
       }
