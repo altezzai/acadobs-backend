@@ -365,38 +365,38 @@ console.log(  student_id,
       const payment_attachmentUrl =
         req.uploadedFiles?.payment_attachment?.url || null;
 
-      // const payment = await Payment.create(
-      //   {
-      //     school_id,
-      //     student_id,
-      //     invoice_student_id,
-      //     amount,
-      //     payment_date,
-      //     payment_category,
-      //     transaction_id: transaction_id || null,
-      //     payment_method,
-      //     payment_status: "pending",
-      //     recorded_by: req.user.user_id,
-      //     payment_attachment: payment_attachmentUrl,
-      //   },
-      //   {
-      //     transaction,
-      //   }
-      // );
+      const payment = await Payment.create(
+        {
+          school_id,
+          student_id,
+          invoice_student_id,
+          amount,
+          payment_date,
+          payment_category,
+          transaction_id: transaction_id || null,
+          payment_method,
+          payment_status: "pending",
+          recorded_by: req.user.user_id,
+          payment_attachment: payment_attachmentUrl,
+        },
+        {
+          transaction,
+        }
+      );
 
-      // await InvoiceStudent.update(
-      //   {
-      //     status: "waiting_for_approval",
-      //   },
-      //   {
-      //     where: {
-      //       id: invoice_student_id,
-      //     },
-      //     transaction,
-      //   }
-      // );
+      await InvoiceStudent.update(
+        {
+          status: "waiting_for_approval",
+        },
+        {
+          where: {
+            id: invoice_student_id,
+          },
+          transaction,
+        }
+      );
 
-      // return payment;
+      return payment;
     });
 
     try {
