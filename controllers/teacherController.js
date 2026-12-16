@@ -887,7 +887,7 @@ const getMyClassExamMark = async (req, res) => {
 
 const getTrashedInternalMarkByRecordedBy = async (req, res) => {
   try {
-    const { recorded_by } = req.query;
+    const  recorded_by  = req.user.user_id;
     const searchQuery = req.query.q || "";
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 10;
@@ -935,7 +935,7 @@ const getTrashedInternalMarkByRecordedBy = async (req, res) => {
 
 const getTrashedExamMarkByRecordedBy = async (req, res) => {
   try {
-    const { recorded_by } = req.query;
+    const  recorded_by  = req.user.user_id;
     const searchQuery = req.query.q || "";
     const page = parseInt(req.query.page) || 1;
     const limit = parseInt(req.query.limit) || 10;

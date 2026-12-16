@@ -311,7 +311,12 @@ const createPayment = async (req, res) => {
       transaction_id,
       payment_method,
     } = req.body;
-
+console.log(  student_id,
+      invoice_student_id,
+      amount,
+      payment_date,
+      payment_category,
+      payment_method,"-----")
     if (
       !student_id ||
       !school_id ||
@@ -360,38 +365,38 @@ const createPayment = async (req, res) => {
       const payment_attachmentUrl =
         req.uploadedFiles?.payment_attachment?.url || null;
 
-      const payment = await Payment.create(
-        {
-          school_id,
-          student_id,
-          invoice_student_id,
-          amount,
-          payment_date,
-          payment_category,
-          transaction_id: transaction_id || null,
-          payment_method,
-          payment_status: "pending",
-          recorded_by: req.user.user_id,
-          payment_attachment: payment_attachmentUrl,
-        },
-        {
-          transaction,
-        }
-      );
+      // const payment = await Payment.create(
+      //   {
+      //     school_id,
+      //     student_id,
+      //     invoice_student_id,
+      //     amount,
+      //     payment_date,
+      //     payment_category,
+      //     transaction_id: transaction_id || null,
+      //     payment_method,
+      //     payment_status: "pending",
+      //     recorded_by: req.user.user_id,
+      //     payment_attachment: payment_attachmentUrl,
+      //   },
+      //   {
+      //     transaction,
+      //   }
+      // );
 
-      await InvoiceStudent.update(
-        {
-          status: "waiting_for_approval",
-        },
-        {
-          where: {
-            id: invoice_student_id,
-          },
-          transaction,
-        }
-      );
+      // await InvoiceStudent.update(
+      //   {
+      //     status: "waiting_for_approval",
+      //   },
+      //   {
+      //     where: {
+      //       id: invoice_student_id,
+      //     },
+      //     transaction,
+      //   }
+      // );
 
-      return payment;
+      // return payment;
     });
 
     try {
@@ -432,7 +437,6 @@ const createPayment = async (req, res) => {
           },
           attributes: ["user_id"],
         });
-
         const paymentPermittedUserIds = paymentPermissions.map((p) => p.user_id);
         if (paymentPermittedUserIds.length > 0) {
           permittedStaffUsers = await User.findAll({
@@ -446,6 +450,7 @@ const createPayment = async (req, res) => {
           });
         }
       }
+console.log(permittedStaffUsers,"---------")
 
       const tokens = [
         ...new Set(
@@ -483,7 +488,7 @@ const createPayment = async (req, res) => {
 
     return res.status(201).json({
       message: "Payment created",
-      payment,
+      // payment,
     });
 
   } catch (error) {
