@@ -515,6 +515,45 @@ const deleteInternalMark = async (req, res) => {
     res.status(500).json({ error: "Delete failed" });
   }
 };
+const deleteTermMark = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.user_id;
+    const school_id = req.user.school_id;
+    const termMark = await InternalMark.findOne({
+      where: {
+        id,
+        recorded_by: userId,
+        trash: false,
+        school_id,
+        exam_id: { [Op.not]: null },
+      },
+      include: [
+        {
+          model: Exam,
+          attributes: ["id", "publish"],
+        },
+      ],
+    });
+    if (!termMark) {
+      return res.status(404).json({ error: "Term mark not found" });
+    }
+    const associatedExam = termMark.exam || termMark.Exam;
+    if (!associatedExam) {
+      return res.status(404).json({ error: "Associated exam not found" });
+    }
+    if (associatedExam.publish !== false) {
+      return res.status(400).json({
+        error: "Cannot delete term marks of a published exam",
+      });
+    }
+    await termMark.update({ trash: true });
+    res.status(200).json({ message: "Term mark soft-deleted" });
+  } catch (error) {
+    logger.error("userId:", req.user.user_id, "Error deleting term mark:", error);
+    res.status(500).json({ error: "Delete failed" });
+  }
+};
 const deleteMarkById = async (req, res) => {
   try {
     const { mark_id } = req.params;
@@ -943,6 +982,105 @@ const getTrashedExamMarkByRecordedBy = async (req, res) => {
     res.status(500).json({ error: "Failed to fetch exams" });
   }
 };
+const permanentDeleteInternalMarks = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.user_id;
+    const school_id = req.user.school_id;
+
+    const internalMark = await InternalMark.findOne({
+      where: {
+        id,
+        school_id,
+        trash: true,
+        exam_id: null,
+      },
+    });
+
+    if (!internalMark) {
+      return res.status(404).json({ error: "Internal Mark not found in trash" });
+    }
+
+    if (Number(internalMark.recorded_by) !== Number(userId)) {
+      return res.status(403).json({
+        error: "Only the recorded user can permanently delete this internal mark",
+      });
+    }
+
+    const transaction = await InternalMark.sequelize.transaction();
+    try {
+      await Mark.destroy({ where: { internal_id: internalMark.id }, transaction });
+      await internalMark.destroy({ transaction });
+      await transaction.commit();
+    } catch (err) {
+      await transaction.rollback();
+      throw err;
+    }
+
+    return res.status(200).json({ message: "Internal Mark permanently deleted" });
+  } catch (error) {
+    logger.error("userId:", req.user.user_id, "Error permanently deleting internal mark:", error);
+    console.error("Error permanently deleting internal mark:", error);
+    return res.status(500).json({ error: "Failed to permanently delete internal mark" });
+  }
+};
+
+const permanentDeleteTermMarks = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const userId = req.user.user_id;
+    const school_id = req.user.school_id;
+
+    const termMark = await InternalMark.findOne({
+      where: {
+        id,
+        school_id,
+        trash: true,
+        exam_id: { [Op.not]: null },
+      },
+      include: [
+        {
+          model: Exam,
+          attributes: ["id", "publish"],
+        },
+      ],
+    });
+
+    if (!termMark) {
+      return res.status(404).json({ error: "Term Mark not found in trash" });
+    }
+
+    if (Number(termMark.recorded_by) !== Number(userId)) {
+      return res.status(403).json({
+        error: "Only the recorded user can permanently delete this term mark",
+      });
+    }
+
+    const associatedExam = termMark.exam || termMark.Exam;
+    if (associatedExam && associatedExam.publish) {
+      return res.status(400).json({
+        error: "Cannot permanently delete term marks of a published exam",
+      });
+    }
+
+    const transaction = await InternalMark.sequelize.transaction();
+    try {
+      await Mark.destroy({ where: { internal_id: termMark.id }, transaction });
+      await termMark.destroy({ transaction });
+      await transaction.commit();
+    } catch (err) {
+      await transaction.rollback();
+      throw err;
+    }
+
+    return res.status(200).json({ message: "Term Mark permanently deleted" });
+  } catch (error) {
+    logger.error("userId:", req.user.user_id, "Error permanently deleting term mark:", error);
+    console.error("Error permanently deleting term mark:", error);
+    return res.status(500).json({ error: "Failed to permanently delete term mark" });
+  }
+};
+
 const restoreInternalMark = async (req, res) => {
   try {
     const { id } = req.params;
@@ -6440,6 +6578,7 @@ module.exports = {
   updateMark,
   createNewMarksByInternalId,
   deleteInternalMark,
+  deleteTermMark,
   deleteMarkById,
   getInternalMarkByRecordedBy,
   bulkUpdateMarks,
@@ -6449,6 +6588,8 @@ module.exports = {
   getMyClassInternalMark,
   getTrashedExamMarkByRecordedBy,
   getTrashedInternalMarkByRecordedBy,
+  permanentDeleteInternalMarks,
+  permanentDeleteTermMarks,
   restoreInternalMark,
   getMissingStudentsFromClassByInternalMarkId,
 

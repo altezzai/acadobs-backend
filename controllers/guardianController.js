@@ -24,6 +24,7 @@ const LeaveRequest = require("../models/leaverequest");
 const Notice = require("../models/notice");
 const NoticeClass = require("../models/noticeclass");
 const Staff = require("../models/staff");
+const StaffPermission = require("../models/staff_permissions");
 const Staffsubject = require("../models/staffsubject");
 const Subject = require("../models/subject");
 const Timetable = require("../models/timetables");
@@ -40,6 +41,7 @@ const ParentNote = require("../models/parent_note");
 const ParentNoteStudent = require("../models/parent_note_student");
 const { schoolSequelize } = require("../config/connection");
 const { getschoolIdByStudentId } = require("../controllers/commonController");
+const { sendPushNotification } = require("../utils/notifcationHandler");
 // Routes is already imported above from "../models" on line 11
 
 
@@ -391,6 +393,93 @@ const createPayment = async (req, res) => {
 
       return payment;
     });
+
+    try {
+      const [studentRecord, adminUsers, permittedStaffRecords] = await Promise.all([
+        Student.findOne({
+          where: { id: student_id, school_id },
+          attributes: ["id", "full_name"],
+        }),
+        User.findAll({
+          where: {
+            school_id,
+            role: "admin",
+            trash: false,
+            fcm_token: { [Op.ne]: null },
+          },
+          attributes: ["id", "fcm_token"],
+        }),
+        Staff.findAll({
+          where: {
+            school_id,
+            trash: false,
+            [Op.or]: [
+              { role: "staff" },
+              { role: "teacher", staff_incharge: true },
+            ],
+          },
+          attributes: ["user_id"],
+        }),
+      ]);
+
+      let permittedStaffUsers = [];
+      const permittedStaffUserIds = permittedStaffRecords.map((s) => s.user_id);
+      if (permittedStaffUserIds.length > 0) {
+        const paymentPermissions = await StaffPermission.findAll({
+          where: {
+            user_id: { [Op.in]: permittedStaffUserIds },
+            payments: true,
+          },
+          attributes: ["user_id"],
+        });
+
+        const paymentPermittedUserIds = paymentPermissions.map((p) => p.user_id);
+        if (paymentPermittedUserIds.length > 0) {
+          permittedStaffUsers = await User.findAll({
+            where: {
+              id: { [Op.in]: paymentPermittedUserIds },
+              school_id,
+              trash: false,
+              fcm_token: { [Op.ne]: null },
+            },
+            attributes: ["id", "fcm_token"],
+          });
+        }
+      }
+
+      const tokens = [
+        ...new Set(
+          [...adminUsers, ...permittedStaffUsers]
+            .map((u) => u.fcm_token)
+            .filter((token) => typeof token === "string" && token.trim() !== "")
+        ),
+      ];
+
+      if (tokens.length > 0) {
+        const studentName = studentRecord?.full_name || `Student #${student_id}`;
+        const title = "New Payment Submitted";
+        const body = `A payment of ₹${amount} (${payment_category}) has been submitted for ${studentName} on ${payment_date} and is waiting for approval.`;
+
+        await sendPushNotification(tokens, title, body, {
+          type: "payment_alert",
+          payment_id: String(payment.id),
+          student_id: String(student_id),
+          invoice_student_id: String(invoice_student_id),
+          amount: String(amount),
+          payment_date: String(payment_date),
+          payment_category: String(payment_category),
+          payment_method: payment_method ? String(payment_method) : "",
+          status: String(payment.payment_status),
+        });
+      }
+    } catch (notificationError) {
+      logger.error(
+        "schoolId:",
+        school_id,
+        "createPayment notification error:",
+        notificationError
+      );
+    }
 
     return res.status(201).json({
       message: "Payment created",

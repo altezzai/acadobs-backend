@@ -64,6 +64,7 @@ router.post("/checkExistingInternal", teacherController.checkExistingInternal);
 router.get("/internalmarks/:id", teacherController.getInternalMarksById);
 router.put("/internalmarks/:id", teacherController.updateInternalMark);
 router.delete("/internalmarks/:id", teacherController.deleteInternalMark);
+router.delete("/deleteTermMark/:id", teacherController.deleteTermMark);
 router.get("/getInternalMarksByIdWithSubject/:id", teacherController.getInternalMarksByIdWithSubject);
 router.post("/createNewMarksByInternalId/:internal_id", teacherController.createNewMarksByInternalId);
 router.delete("/deleteMarkById/:mark_id", teacherController.deleteMarkById);  
@@ -89,6 +90,14 @@ router.get(
 router.patch(
   "/restoreInternalMark/:id",
   teacherController.restoreInternalMark);
+router.delete(
+  "/permanentDeleteInternalMarks/:id",
+  teacherController.permanentDeleteInternalMarks,
+);
+router.delete(
+  "/permanentDeleteTermMarks/:id",
+  teacherController.permanentDeleteTermMarks,
+);
 router.get(
     "/getMissingStudentsfromClassByHomeworkId/:id",
     teacherController.getMissingStudentsfromClassByHomeworkId,
