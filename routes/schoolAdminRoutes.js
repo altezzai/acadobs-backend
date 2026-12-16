@@ -797,6 +797,7 @@ router.get(
 );
 router.get("/getStudents", commonController.getStudents);
 router.put("/changePassword", commonController.changePassword);
+router.put("/updateFcmToken", commonController.updateFcmToken);
 router.get("/getMyProfileAndSchoolDetails",commonController.getMyProfileAndSchoolDetails);
 router.get("/getAllDriverUsers", commonController.getAllDriverUsers);
 

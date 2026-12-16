@@ -410,9 +410,8 @@ console.log(  student_id,
             school_id,
             role: "admin",
             trash: false,
-            fcm_token: { [Op.ne]: null },
           },
-          attributes: ["id", "fcm_token"],
+          attributes: ["id", "name", "fcm_token"],
         }),
         Staff.findAll({
           where: {
@@ -444,22 +443,20 @@ console.log(  student_id,
               id: { [Op.in]: paymentPermittedUserIds },
               school_id,
               trash: false,
-              fcm_token: { [Op.ne]: null },
             },
-            attributes: ["id", "fcm_token"],
+            attributes: ["id", "name", "fcm_token"],
           });
         }
       }
-console.log(permittedStaffUsers,"---------")
 
+      const recipientUsers = [...adminUsers, ...permittedStaffUsers];
       const tokens = [
         ...new Set(
-          [...adminUsers, ...permittedStaffUsers]
-            .map((u) => u.fcm_token)
-            .filter((token) => typeof token === "string" && token.trim() !== "")
+          recipientUsers
+          .map((u) => u.fcm_token)
+          .filter((token) => typeof token === "string" && token.trim() !== "")
         ),
       ];
-
       if (tokens.length > 0) {
         const studentName = studentRecord?.full_name || `Student #${student_id}`;
         const title = "New Payment Submitted";
@@ -467,14 +464,14 @@ console.log(permittedStaffUsers,"---------")
 
         await sendPushNotification(tokens, title, body, {
           type: "payment_alert",
-          payment_id: String(payment.id),
+          payment_id: payment?.id ? String(payment.id) : "",
           student_id: String(student_id),
           invoice_student_id: String(invoice_student_id),
           amount: String(amount),
           payment_date: String(payment_date),
           payment_category: String(payment_category),
           payment_method: payment_method ? String(payment_method) : "",
-          status: String(payment.payment_status),
+          status: payment?.payment_status ? String(payment.payment_status) : "pending",
         });
       }
     } catch (notificationError) {

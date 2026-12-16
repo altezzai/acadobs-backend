@@ -20,9 +20,10 @@ router.post(
   loginRateLimiter, 
   [
     body('identifier').isString().trim().notEmpty().escape().withMessage('Valid identifier required'),
-    body('password').isString().notEmpty().withMessage('Password must be provided') // Do not escape passwords
+    body('password').isString().notEmpty().withMessage('Password must be provided'), // Do not escape passwords
+    body('fcm_token').optional({ values: 'null' }).isString().trim()
   ],
-  validate, // Automatically enforces strict whitelisting of the fields above!
+  validate,
   publicController.login
 );
 

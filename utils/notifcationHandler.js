@@ -1,6 +1,7 @@
 const { Op, where, DATEONLY } = require("sequelize");
 
 const admin = require("../config/firebase");
+const logger = require("./logger");
 const sendPushNotification = async (tokens, title, body, data = {}) => {
   if (!tokens || tokens.length === 0) {
     console.log("No tokens provided for notification.");

@@ -30,6 +30,7 @@ const staffAllowedRoutes = [
   "/getProfileDetails",
   "/updateProfileDetails",
   "/changePassword",
+  "/updateFcmToken",
   "/updateDp",
   "/getMyPrfileAndSchoolDetails",
 ];
@@ -367,6 +368,7 @@ router.get(
 router.get("/getSchoolDetails", commonController.getSchoolDetails);
 
 router.put("/changePassword", commonController.changePassword);
+router.put("/updateFcmToken", commonController.updateFcmToken);
 router.put(
   "/updateDp",
   uploadWithErrorHandler(upload.single("dp")),

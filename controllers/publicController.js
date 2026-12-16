@@ -12,7 +12,8 @@ const jwtExpTime = process.env.JWT_EXP_TIME || "60m";
 const expiredDays = process.env.EXPIRED_DAYS || 90;
 const login = async (req, res) => {
   try {
-    const { identifier, password } = req.body;
+    const { identifier, password, fcm_token } = req.body;
+    console.log(req.body,"####")
     if (!identifier || !password) {
       return res
         .status(400)
@@ -33,6 +34,13 @@ const login = async (req, res) => {
     if (!isPasswordValid) {
       return res.status(401).json({ message: "Invalid credentials" });
     }
+
+    if (typeof fcm_token === "string" && fcm_token.trim() !== "") {
+      user.fcm_token = fcm_token.trim();
+
+      await user.save();
+    }
+    console.log(fcm_token,"******")
 
     // await Session.destroy({ where: { user_id: user.id } });
 

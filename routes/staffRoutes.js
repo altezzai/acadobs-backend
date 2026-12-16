@@ -696,6 +696,7 @@ router.get(
 router.get("/getMyProfileAndSchoolDetails",commonController.getMyProfileAndSchoolDetails);
 
 router.put("/changePassword", commonController.changePassword);
+router.put("/updateFcmToken", commonController.updateFcmToken);
 router.get("/getExamTitles",selectionListController.getExamTitles);
 router.get("/getLeaveTypes", selectionListController.getLeaveTypes);
 

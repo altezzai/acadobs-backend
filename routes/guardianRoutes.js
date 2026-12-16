@@ -272,7 +272,7 @@ router.put(
 );
 router.put(
   "/updateFcmToken",
-  [body("fcm_token").optional().isString().trim().escape()],
+  [body("fcm_token").optional().isString().trim()],
   commonController.updateFcmToken,
 );
 
