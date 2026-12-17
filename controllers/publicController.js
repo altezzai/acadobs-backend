@@ -1,7 +1,7 @@
 //i want set jwt login and signup page
 const jwt = require("jsonwebtoken");
 const secretKey = process.env.JWT_SECRET;
-const { User, Session, Otp, sequelize } = require("../models");
+const { User, Session, Otp, Staff, sequelize } = require("../models");
 const bcrypt = require("bcrypt");
 const { Op } = require("sequelize");
 const logger = require("../utils/logger");
@@ -72,6 +72,23 @@ const login = async (req, res) => {
       secretKey,
       { expiresIn: jwtExpTime }
     );
+    let admin_access = false;
+    if (["superadmin", "admin", "staff"].includes(user.role)) {
+      admin_access = true;
+    } else if (user.role === "teacher") {
+      const staffIncharge = await Staff.findOne({
+        where: {
+          user_id: user.id,
+          school_id: user.school_id,
+          role: "teacher",
+          staff_incharge: true,
+          trash: false,
+        },
+        attributes: ["id"],
+      });
+      admin_access = Boolean(staffIncharge);
+    }
+
     const userData = {
       user_id: user.id,
       name: user.name,
@@ -80,7 +97,7 @@ const login = async (req, res) => {
       role: user.role,
       school_id: user.school_id,
       dp: user.dp,
-
+      admin_access,
     };
     res.status(200).json({ message: "Login successful", token, refreshToken, userData });
   } catch (error) {
